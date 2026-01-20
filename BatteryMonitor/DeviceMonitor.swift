@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import BackgroundTasks
+import Darwin
 
 struct BatteryCheck: Identifiable, Codable, Equatable {
     let id: UUID
@@ -44,9 +45,7 @@ final class DeviceMonitor: ObservableObject {
 
     @Published private(set) var timeToEmptyText: String = "Estimating…"
     @Published private(set) var timeToFullText: String = "Estimating…"
-    @Published private(set) var estimateConfidenceText: String = "Low"
-    @Published private(set) var estimateSamples: Int = 0
-    @Published private(set) var estimateMonitoringDurationText: String = "0s"
+    @Published private(set) var isJailbroken: Bool = false
 
     @Published private(set) var checks: [BatteryCheck] = []
     @Published private(set) var isMonitoring: Bool = false
@@ -54,20 +53,9 @@ final class DeviceMonitor: ObservableObject {
     private var timer: Timer?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
 
-    private struct Sample {
-        let t: TimeInterval
-        let level: Double
-    }
-
-    // Estimation state
-    private var samples: [Sample] = []
-    private var firstSampleDate: Date?
-    private var lastBatteryState: UIDevice.BatteryState = .unknown
-    private var lastLevel: Double?
-    private var smoothedSlope: Double? // level per second
-
     private let checksStoreKey = "BatteryMonitor.checks.v1"
     private let maxChecksToKeep = 2000
+    private static let iokitHandle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW)
 
     private init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -128,7 +116,8 @@ final class DeviceMonitor: ObservableObject {
             self.thermalStateDescription = thermal
 
             self.appendCheck(now: now, level: self.batteryLevel, state: state, lowPower: lowPower)
-            self.updateSamplesAndEstimates(batteryLevel: self.batteryLevel, state: state, now: now)
+            self.updateTimeEstimates(state: state)
+            self.isJailbroken = Self.detectJailbreak()
         }
     }
 
@@ -166,204 +155,101 @@ final class DeviceMonitor: ObservableObject {
         thermalStateDescription = Self.describeThermal(ProcessInfo.processInfo.thermalState)
     }
 
-    // MARK: - Better estimation
-    private func updateSamplesAndEstimates(batteryLevel: Double, state: UIDevice.BatteryState, now: Date) {
-        // Treat .full as plugged-in direction
-        let normalizedState: UIDevice.BatteryState = (state == .full) ? .charging : state
+    // MARK: - Time estimates (private API)
+    private func updateTimeEstimates(state: UIDevice.BatteryState) {
+        let estimate = Self.powerSourceEstimate()
+        let emptyMinutes = estimate?.timeToEmptyMinutes
+        let fullMinutes = estimate?.timeToFullMinutes
 
-        // Reset when direction meaningfully changes (charging vs unplugged).
-        let directionChanged =
-            (lastBatteryState == .unplugged && normalizedState == .charging) ||
-            (lastBatteryState == .charging && normalizedState == .unplugged) ||
-            (lastBatteryState == .unknown)
-
-        if directionChanged {
-            samples.removeAll()
-            firstSampleDate = nil
-            smoothedSlope = nil
-            lastLevel = nil
-            lastBatteryState = normalizedState
+        if let minutes = emptyMinutes {
+            timeToEmptyText = Self.formatDuration(TimeInterval(minutes * 60))
         } else {
-            lastBatteryState = normalizedState
+            timeToEmptyText = "Estimating…"
         }
-
-        if firstSampleDate == nil { firstSampleDate = now }
-        guard let start = firstSampleDate else { return }
-        let t = now.timeIntervalSince(start)
-
-        // Outlier rejection: ignore sudden large jumps (often sensor/reporting noise)
-        if let prev = lastLevel {
-            let jump = abs(batteryLevel - prev)
-            if jump > 0.03 { // > 3% in one tick is usually bogus at 30s cadence
-                // still update UI bookkeeping, but don't learn from it
-                estimateSamples = samples.count
-                estimateMonitoringDurationText = Self.formatDuration(max(0, t))
-                estimateConfidenceText = "Low"
-                return
-            }
-        }
-        lastLevel = batteryLevel
-
-        samples.append(.init(t: t, level: batteryLevel))
-
-        // Keep up to ~12 hours @ 30s
-        if samples.count > 1440 {
-            samples.removeFirst(samples.count - 1440)
-        }
-
-        estimateSamples = samples.count
-        estimateMonitoringDurationText = Self.formatDuration(max(0, t))
-
-        timeToEmptyText = "Estimating…"
-        timeToFullText = "Estimating…"
 
         if state == .full {
             timeToFullText = "Full"
-            estimateConfidenceText = "High"
-            return
-        }
-
-        guard samples.count >= 8 else {
-            estimateConfidenceText = "Low"
-            return
-        }
-
-        // Use recent window for fit (more responsive), but still stable
-        let window = Self.lastWindow(samples: samples, maxCount: 90) // last ~45 min
-        let fit = Self.weightedLinearFit(samples: window, halfLifeSeconds: 12 * 60) // 12 min half-life
-
-        guard let slope = fit.slope, abs(slope) > 1e-10 else {
-            estimateConfidenceText = "Low"
-            return
-        }
-
-        // Smooth the slope over time so the estimate doesn’t swing
-        let alpha = 0.25
-        if let s = smoothedSlope {
-            smoothedSlope = (1 - alpha) * s + alpha * slope
+        } else if let minutes = fullMinutes {
+            timeToFullText = Self.formatDuration(TimeInterval(minutes * 60))
         } else {
-            smoothedSlope = slope
-        }
-
-        let usedSlope = smoothedSlope ?? slope
-        let r2 = fit.r2 ?? 0
-        estimateConfidenceText = Self.confidenceText(sampleCount: window.count, r2: r2)
-
-        if normalizedState == .unplugged {
-            // battery level decreases => slope < 0
-            guard usedSlope < 0 else { return }
-            let seconds = batteryLevel / (-usedSlope)
-            timeToEmptyText = Self.formatDuration(seconds)
-        } else if normalizedState == .charging {
-            // battery level increases => slope > 0
-            guard usedSlope > 0 else { return }
-            let seconds = (1.0 - batteryLevel) / usedSlope
-            timeToFullText = Self.formatDuration(seconds)
+            timeToFullText = "Estimating…"
         }
     }
 
-    private static func lastWindow(samples: [Sample], maxCount: Int) -> [Sample] {
-        if samples.count <= maxCount { return samples }
-        return Array(samples.suffix(maxCount))
+    private struct PowerSourceEstimate {
+        let timeToEmptyMinutes: Int?
+        let timeToFullMinutes: Int?
     }
 
-    private struct Fit {
-        let slope: Double?
-        let intercept: Double?
-        let r2: Double?
+    private static func powerSourceEstimate() -> PowerSourceEstimate? {
+        guard let handle = iokitHandle else { return nil }
+
+        typealias IOPSCopyPowerSourcesInfoType = @convention(c) () -> Unmanaged<CFTypeRef>?
+        typealias IOPSCopyPowerSourcesListType = @convention(c) (CFTypeRef) -> Unmanaged<CFArray>?
+        typealias IOPSCopyPowerSourcesDescriptionType = @convention(c) (CFTypeRef, CFTypeRef) -> Unmanaged<CFDictionary>?
+
+        func load<T>(_ name: String, _ type: T.Type) -> T? {
+            guard let sym = dlsym(handle, name) else { return nil }
+            return unsafeBitCast(sym, to: type)
+        }
+
+        guard let copyInfo = load("IOPSCopyPowerSourcesInfo", IOPSCopyPowerSourcesInfoType.self),
+              let copyList = load("IOPSCopyPowerSourcesList", IOPSCopyPowerSourcesListType.self),
+              let copyDesc = load("IOPSCopyPowerSourcesDescription", IOPSCopyPowerSourcesDescriptionType.self) else {
+            return nil
+        }
+
+        guard let info = copyInfo()?.takeRetainedValue() else { return nil }
+        guard let list = copyList(info)?.takeRetainedValue() as NSArray? else { return nil }
+
+        for item in list {
+            guard let desc = copyDesc(info, item as CFTypeRef)?.takeRetainedValue() as NSDictionary? else {
+                continue
+            }
+
+            let timeToEmpty = (desc["TimeToEmpty"] as? NSNumber)?.intValue
+            let timeToFull = (desc["TimeToFullCharge"] as? NSNumber)?.intValue
+
+            return PowerSourceEstimate(
+                timeToEmptyMinutes: normalizeEstimateMinutes(timeToEmpty),
+                timeToFullMinutes: normalizeEstimateMinutes(timeToFull)
+            )
+        }
+
+        return nil
     }
 
-    /// Weighted least squares with exponential decay weights.
-    /// halfLifeSeconds: how quickly older points lose influence.
-    private static func weightedLinearFit(samples: [Sample], halfLifeSeconds: Double) -> Fit {
-        guard samples.count >= 2 else { return .init(slope: nil, intercept: nil, r2: nil) }
-        guard halfLifeSeconds > 0 else { return linearFit(samples: samples) }
-
-        let tMax = samples.last!.t
-        let lambda = log(2) / halfLifeSeconds
-
-        // Weighted means
-        var wSum = 0.0
-        var wtSum = 0.0
-        var wySum = 0.0
-
-        for s in samples {
-            let age = tMax - s.t
-            let w = exp(-lambda * age)
-            wSum += w
-            wtSum += w * s.t
-            wySum += w * s.level
-        }
-        guard wSum > 0 else { return .init(slope: nil, intercept: nil, r2: nil) }
-
-        let meanT = wtSum / wSum
-        let meanY = wySum / wSum
-
-        var sxx = 0.0
-        var sxy = 0.0
-        var syy = 0.0
-
-        for s in samples {
-            let age = tMax - s.t
-            let w = exp(-lambda * age)
-            let xt = s.t - meanT
-            let yy = s.level - meanY
-            sxx += w * xt * xt
-            sxy += w * xt * yy
-            syy += w * yy * yy
-        }
-
-        guard sxx > 0 else { return .init(slope: nil, intercept: nil, r2: nil) }
-
-        let b = sxy / sxx
-        let a = meanY - b * meanT
-
-        // Weighted R^2 approximation
-        var ssRes = 0.0
-        for s in samples {
-            let age = tMax - s.t
-            let w = exp(-lambda * age)
-            let pred = a + b * s.t
-            let err = s.level - pred
-            ssRes += w * err * err
-        }
-        let r2 = syy > 0 ? max(0, min(1, 1 - (ssRes / syy))) : 0
-
-        return .init(slope: b, intercept: a, r2: r2)
+    private static func normalizeEstimateMinutes(_ value: Int?) -> Int? {
+        guard let value else { return nil }
+        return value >= 0 ? value : nil
     }
 
-    private static func linearFit(samples: [Sample]) -> Fit {
-        guard samples.count >= 2 else { return .init(slope: nil, intercept: nil, r2: nil) }
+    private static func detectJailbreak() -> Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        let paths = [
+            "/Applications/Cydia.app",
+            "/Library/MobileSubstrate/MobileSubstrate.dylib",
+            "/bin/bash",
+            "/usr/sbin/sshd",
+            "/etc/apt",
+            "/private/var/lib/apt/"
+        ]
 
-        let n = Double(samples.count)
-        let meanT = samples.map { $0.t }.reduce(0, +) / n
-        let meanY = samples.map { $0.level }.reduce(0, +) / n
-
-        var sxx = 0.0
-        var sxy = 0.0
-        var syy = 0.0
-
-        for s in samples {
-            let xt = s.t - meanT
-            let yy = s.level - meanY
-            sxx += xt * xt
-            sxy += xt * yy
-            syy += yy * yy
+        if paths.contains(where: { FileManager.default.fileExists(atPath: $0) }) {
+            return true
         }
 
-        guard sxx > 0 else { return .init(slope: nil, intercept: nil, r2: nil) }
-
-        let b = sxy / sxx
-        let a = meanY - b * meanT
-
-        let ssRes = samples.reduce(0.0) { acc, s in
-            let pred = a + b * s.t
-            let err = s.level - pred
-            return acc + err * err
+        let testPath = "/private/\(UUID().uuidString)"
+        do {
+            try "jailbreak-test".write(toFile: testPath, atomically: true, encoding: .utf8)
+            try FileManager.default.removeItem(atPath: testPath)
+            return true
+        } catch {
+            return false
         }
-        let r2 = syy > 0 ? max(0, min(1, 1 - (ssRes / syy))) : 0
-
-        return .init(slope: b, intercept: a, r2: r2)
+        #endif
     }
 
     private static func describeBatteryState(_ s: UIDevice.BatteryState) -> String {
@@ -395,12 +281,6 @@ final class DeviceMonitor: ObservableObject {
         if h > 0 { return "\(h)h \(m)m" }
         if m > 0 { return "\(m)m \(sec)s" }
         return "\(sec)s"
-    }
-
-    private static func confidenceText(sampleCount: Int, r2: Double) -> String {
-        if sampleCount >= 40 && r2 >= 0.85 { return "High" }
-        if sampleCount >= 20 && r2 >= 0.65 { return "Medium" }
-        return "Low"
     }
 
     // MARK: - BackgroundTasks
