@@ -33,8 +33,11 @@ struct BatteryCheck: Identifiable, Codable, Equatable {
 final class DeviceMonitor: ObservableObject {
     static let shared = DeviceMonitor()
 
-    private static let refreshTaskId = "com.mekabrine.BatteryMonitor.refresh"
-    private static let processingTaskId = "com.mekabrine.BatteryMonitor.processing"
+    private static var bundleIdentifier: String {
+        Bundle.main.bundleIdentifier ?? "com.mekabrine.BatteryMonitor"
+    }
+    private static var refreshTaskId: String { "\(bundleIdentifier).refresh" }
+    private static var processingTaskId: String { "\(bundleIdentifier).processing" }
 
     @Published private(set) var batteryLevel: Double = 0
     @Published private(set) var batteryState: UIDevice.BatteryState = .unknown
