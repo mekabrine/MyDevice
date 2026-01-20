@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import BackgroundTasks
+import WidgetKit
 
 struct BatteryCheck: Identifiable, Codable, Equatable {
     let id: UUID
@@ -47,6 +48,9 @@ final class DeviceMonitor: ObservableObject {
     @Published private(set) var estimateConfidenceText: String = "Low"
     @Published private(set) var estimateSamples: Int = 0
     @Published private(set) var estimateMonitoringDurationText: String = "0s"
+    @Published private(set) var timeToEmptySeconds: TimeInterval?
+    @Published private(set) var timeToFullSeconds: TimeInterval?
+    @Published private(set) var usesPrivateEstimates: Bool = false
 
     @Published private(set) var checks: [BatteryCheck] = []
     @Published private(set) var isMonitoring: Bool = false
@@ -65,6 +69,8 @@ final class DeviceMonitor: ObservableObject {
     private var lastBatteryState: UIDevice.BatteryState = .unknown
     private var lastLevel: Double?
     private var smoothedSlope: Double? // level per second
+    private var privateTimeToEmptySeconds: TimeInterval?
+    private var privateTimeToFullSeconds: TimeInterval?
 
     private let checksStoreKey = "BatteryMonitor.checks.v1"
     private let maxChecksToKeep = 2000
@@ -119,6 +125,7 @@ final class DeviceMonitor: ObservableObject {
 
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         let thermal = Self.describeThermal(ProcessInfo.processInfo.thermalState)
+        let privateEstimates = PrivateBatteryTimeReader.fetchEstimates()
 
         DispatchQueue.main.async {
             self.batteryLevel = min(1, max(0, level))
@@ -126,9 +133,13 @@ final class DeviceMonitor: ObservableObject {
             self.batteryStateDescription = Self.describeBatteryState(state)
             self.isLowPowerMode = lowPower
             self.thermalStateDescription = thermal
+            self.privateTimeToEmptySeconds = privateEstimates.timeToEmpty
+            self.privateTimeToFullSeconds = privateEstimates.timeToFull
 
             self.appendCheck(now: now, level: self.batteryLevel, state: state, lowPower: lowPower)
             self.updateSamplesAndEstimates(batteryLevel: self.batteryLevel, state: state, now: now)
+            self.applyPrivateEstimatesIfAvailable(state: state)
+            self.persistSharedSnapshot(now: now)
         }
     }
 
@@ -216,9 +227,12 @@ final class DeviceMonitor: ObservableObject {
 
         timeToEmptyText = "Estimating…"
         timeToFullText = "Estimating…"
+        timeToEmptySeconds = nil
+        timeToFullSeconds = nil
 
         if state == .full {
             timeToFullText = "Full"
+            timeToFullSeconds = 0
             estimateConfidenceText = "High"
             return
         }
@@ -254,11 +268,69 @@ final class DeviceMonitor: ObservableObject {
             guard usedSlope < 0 else { return }
             let seconds = batteryLevel / (-usedSlope)
             timeToEmptyText = Self.formatDuration(seconds)
+            timeToEmptySeconds = seconds
         } else if normalizedState == .charging {
             // battery level increases => slope > 0
             guard usedSlope > 0 else { return }
             let seconds = (1.0 - batteryLevel) / usedSlope
             timeToFullText = Self.formatDuration(seconds)
+            timeToFullSeconds = seconds
+        }
+    }
+
+    private func applyPrivateEstimatesIfAvailable(state: UIDevice.BatteryState) {
+        usesPrivateEstimates = false
+
+        switch state {
+        case .unplugged:
+            guard let seconds = privateTimeToEmptySeconds else { return }
+            timeToEmptyText = Self.formatDuration(seconds)
+            timeToEmptySeconds = seconds
+            usesPrivateEstimates = true
+        case .charging, .full:
+            if state == .full {
+                timeToFullText = "Full"
+                timeToFullSeconds = 0
+                usesPrivateEstimates = true
+                return
+            }
+            guard let seconds = privateTimeToFullSeconds else { return }
+            timeToFullText = Self.formatDuration(seconds)
+            timeToFullSeconds = seconds
+            usesPrivateEstimates = true
+        case .unknown:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    private func persistSharedSnapshot(now: Date) {
+        let powerState = Self.sharedPowerState(from: batteryState)
+        let snapshot = SharedBatterySnapshot(
+            date: now,
+            batteryLevel: batteryLevel,
+            powerState: powerState,
+            timeToEmpty: timeToEmptySeconds,
+            timeToFull: timeToFullSeconds,
+            usesPrivateAPI: usesPrivateEstimates
+        )
+        SharedBatteryStore.save(snapshot)
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    private static func sharedPowerState(from state: UIDevice.BatteryState) -> BatteryPowerState {
+        switch state {
+        case .unplugged:
+            return .unplugged
+        case .charging:
+            return .charging
+        case .full:
+            return .full
+        case .unknown:
+            return .unknown
+        @unknown default:
+            return .unknown
         }
     }
 
