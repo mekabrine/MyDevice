@@ -12,7 +12,7 @@
   <string>$(EXECUTABLE_NAME)</string>
 
   <key>CFBundleIdentifier</key>
-  <string>com.mekabrine.MyDevice</string>
+  <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
@@ -44,8 +44,8 @@
 
   <key>BGTaskSchedulerPermittedIdentifiers</key>
   <array>
-    <string>com.mekabrine.BatteryMonitor.refresh</string>
-    <string>com.mekabrine.BatteryMonitor.processing</string>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER).refresh</string>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER).processing</string>
   </array>
 </dict>
 </plist>
